@@ -1,0 +1,15 @@
+--- a/formatter/Formatter.cpp	2026-12-08 07:50:04.184075083 -0600
++++ b/formatter/Formatter.cpp	2026-12-08 07:39:02.054581888 -0600
+@@ -519,7 +519,11 @@
+     }
+ 
+     if (precision < 0) {
+-        if (value.typeId() == QMetaType::Double // If it's a double
++        if (adjusted == UnitVolt || adjusted == UnitWatt || adjusted == UnitAmpere) {
++            precision = 3;
++        } else if (adjusted == UnitRpm) {
++            precision = 0;
++        } else if (value.typeId() == QMetaType::Double // If it's a double
+             || adjusted > unit // or we're using a larger prefix
+             || (value.typeId() == QMetaType::QString && value.toString().contains(QLocale().decimalPoint()))) { // or it's a string that contains a double
+             precision = 1; // use a higher precision

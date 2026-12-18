@@ -1,0 +1,220 @@
+diff -Naur ksystemstats-6.8.3.orig/plugins/gpu/LinuxXeGpu.cpp ksystemstats-6.8.3.xe/plugins/gpu/LinuxXeGpu.cpp
+--- ksystemstats-6.8.3.orig/plugins/gpu/LinuxXeGpu.cpp	2026-11-10 01:26:09.000000000 -0600
++++ ksystemstats-6.8.3.xe/plugins/gpu/LinuxXeGpu.cpp	2026-11-16 19:18:52.921236827 -0600
+@@ -94,8 +94,25 @@
+     m_videoUsage->setMax(100);
+     m_videoUsage->setUnit(KSysGuard::UnitPercent);
+ 
++    m_computeUsage->setName(i18nc("@title", "Compute Usage"));
++    m_computeUsage->setPrefix(name());
++    m_computeUsage->setMin(0);
++    m_computeUsage->setMax(100);
++    m_computeUsage->setUnit(KSysGuard::UnitPercent);
++
++    if (m_maxPower > 0.0) {
++        m_powerProperty->setMax(m_maxPower);
++    }
++
++    if (!m_energyPath.isEmpty()) {
++        connect(m_powerProperty, &KSysGuard::SensorProperty::subscribedChanged, this, [this]() {
++            m_lastEnergy = 0;
++            m_energyTimer.invalidate();
++        });
++    }
++
+     auto updateHelperState = [this]() {
+-        bool anySubscribed = m_usageProperty->isSubscribed() || m_coreFrequencyProperty->isSubscribed() || m_videoUsage->isSubscribed();
++        bool anySubscribed = m_usageProperty->isSubscribed() || m_coreFrequencyProperty->isSubscribed() || m_videoUsage->isSubscribed() || m_computeUsage->isSubscribed();
+         if (anySubscribed && m_helperProcess->state() == QProcess::NotRunning) {
+             m_helperProcess->start();
+         } else if (!anySubscribed && m_helperProcess->state() != QProcess::NotRunning) {
+@@ -107,6 +124,7 @@
+     connect(m_usageProperty, &KSysGuard::SensorProperty::subscribedChanged, this, updateHelperState);
+     connect(m_coreFrequencyProperty, &KSysGuard::SensorProperty::subscribedChanged, this, updateHelperState);
+     connect(m_videoUsage, &KSysGuard::SensorProperty::subscribedChanged, this, updateHelperState);
++    connect(m_computeUsage, &KSysGuard::SensorProperty::subscribedChanged, this, updateHelperState);
+ }
+ 
+ void LinuxXeGpu::update()
+@@ -127,6 +145,23 @@
+     if (m_totalVramProperty->isSubscribed() || m_usedVramProperty->isSubscribed()) {
+         queryVram();
+     }
++    if (!m_energyPath.isEmpty() && m_powerProperty->isSubscribed()) {
++        QFile energyFile(m_energyPath);
++        if (energyFile.open(QIODevice::ReadOnly)) {
++            bool ok = false;
++            const quint64 energy = energyFile.readAll().trimmed().toULongLong(&ok);
++            if (ok) {
++                if (m_energyTimer.isValid() && m_lastEnergy > 0 && energy >= m_lastEnergy) {
++                    const double elapsedSeconds = m_energyTimer.nsecsElapsed() / 1e9;
++                    if (elapsedSeconds > 0.0) {
++                        m_powerProperty->setValue(((energy - m_lastEnergy) / 1e6) / elapsedSeconds);
++                    }
++                }
++                m_lastEnergy = energy;
++                m_energyTimer.restart();
++            }
++        }
++    }
+ }
+ 
+ void LinuxXeGpu::makeSensors()
+@@ -134,6 +169,7 @@
+     GpuDevice::makeSensors();
+ 
+     m_videoUsage = new KSysGuard::SensorProperty(QStringLiteral("video"), QStringLiteral("video"), 0, this);
++    m_computeUsage = new KSysGuard::SensorProperty(QStringLiteral("compute"), QStringLiteral("compute"), 0, this);
+ 
+     discoverHwmonSensors();
+ 
+@@ -205,16 +241,52 @@
+         m_fanSensors << sensor;
+     }
+ 
+-    QString powerPath = m_hwmonPath + QStringLiteral("/power1_input");
+-    if (QFile::exists(powerPath)) {
+-        auto sensor = new KSysGuard::SysFsSensor(QStringLiteral("power"),
+-                                                  powerPath,
+-                                                  0, this);
+-        sensor->setConvertFunction([](const QByteArray &input) {
+-            return input.toLongLong() / 1e6; // microwatts to watts
+-        });
+-        m_powerProperty = sensor;
+-        m_hwmonSensors << sensor;
++    const QStringList maxCandidates = {
++        QStringLiteral("/power1_max"),
++        QStringLiteral("/power2_max"),
++        QStringLiteral("/power1_cap"),
++        QStringLiteral("/power2_cap"),
++        QStringLiteral("/power1_rated_max"),
++        QStringLiteral("/power2_rated_max"),
++    };
++    for (const QString &maxName : maxCandidates) {
++        QFile maxPowerFile(m_hwmonPath + maxName);
++        if (maxPowerFile.open(QIODevice::ReadOnly)) {
++            bool ok = false;
++            const quint64 maxMicroWatts = maxPowerFile.readAll().trimmed().toULongLong(&ok);
++            if (ok && maxMicroWatts > 0) {
++                m_maxPower = maxMicroWatts / 1e6;
++                break;
++            }
++        }
++    }
++
++    bool foundPower = false;
++    for (const QString &powerName : {QStringLiteral("/power1_input"), QStringLiteral("/power2_input")}) {
++        const QString powerPath = m_hwmonPath + powerName;
++        QFile powerTestFile(powerPath);
++        if (powerTestFile.open(QIODevice::ReadOnly) && !powerTestFile.readAll().trimmed().isEmpty()) {
++            auto sensor = new KSysGuard::SysFsSensor(QStringLiteral("power"),
++                                                      powerPath,
++                                                      0, this);
++            sensor->setConvertFunction([](const QByteArray &input) {
++                return input.toLongLong() / 1e6; // microwatts to watts
++            });
++            m_powerProperty = sensor;
++            m_hwmonSensors << sensor;
++            foundPower = true;
++            break;
++        }
++    }
++
++    if (!foundPower) {
++        for (const QString &energyName : {QStringLiteral("/energy1_input"), QStringLiteral("/energy2_input")}) {
++            const QString energyPath = m_hwmonPath + energyName;
++            if (QFile::exists(energyPath)) {
++                m_energyPath = energyPath;
++                break;
++            }
++        }
+     }
+ }
+ 
+@@ -278,18 +350,28 @@
+             continue;
+         }
+ 
++        quint64 combinedUsage = 0;
++        bool hasUsage = false;
+         for (int i = 1; i < parts.size(); i += 2) {
+             const QString &label = parts[i];
+             const quint64 value = parts[i + 1].toULongLong();
+ 
+             if (label == QLatin1String("Frequency")) {
+                 m_coreFrequencyProperty->setValue(value);
++            } else if (label == QLatin1String("Compute")) {
++                m_computeUsage->setValue(value);
++                combinedUsage = std::max(combinedUsage, value);
++                hasUsage = true;
+             } else if (label == QLatin1String("Render")) {
+-                m_usageProperty->setValue(value);
++                combinedUsage = std::max(combinedUsage, value);
++                hasUsage = true;
+             } else if (label == QLatin1String("Video")) {
+                 m_videoUsage->setValue(value);
+             }
+         }
++        if (hasUsage) {
++            m_usageProperty->setValue(combinedUsage);
++        }
+     }
+ }
+ 
+diff -Naur ksystemstats-6.8.3.orig/plugins/gpu/LinuxXeGpu.h ksystemstats-6.8.3.xe/plugins/gpu/LinuxXeGpu.h
+--- ksystemstats-6.8.3.orig/plugins/gpu/LinuxXeGpu.h	2026-11-10 01:26:09.000000000 -0600
++++ ksystemstats-6.8.3.xe/plugins/gpu/LinuxXeGpu.h	2026-11-16 19:18:52.921102317 -0600
+@@ -8,6 +8,8 @@
+ 
+ #include "GpuDevice.h"
+ 
++#include <QElapsedTimer>
++
+ class QProcess;
+ struct udev_device;
+ 
+@@ -43,5 +45,10 @@
+     QList<KSysGuard::SysFsSensor *> m_fanSensors;
+     KSysGuard::SysFsSensor *m_vramTempSensor = nullptr;
+     KSysGuard::SensorProperty *m_videoUsage = nullptr;
++    KSysGuard::SensorProperty *m_computeUsage = nullptr;
+     QString m_hwmonPath;
++    QString m_energyPath;
++    quint64 m_lastEnergy = 0;
++    QElapsedTimer m_energyTimer;
++    double m_maxPower = 0.0;
+ };
+diff -Naur ksystemstats-6.8.3.orig/plugins/gpu/XeHelper.cpp ksystemstats-6.8.3.xe/plugins/gpu/XeHelper.cpp
+--- ksystemstats-6.8.3.orig/plugins/gpu/XeHelper.cpp	2026-11-10 01:26:09.000000000 -0600
++++ ksystemstats-6.8.3.xe/plugins/gpu/XeHelper.cpp	2026-11-16 19:18:52.913216370 -0600
+@@ -80,7 +80,7 @@
+     constexpr int maxInstances = 16;
+     for (int gt = 0; gt < maxGts; ++gt) {
+         bool foundAnyInGt = false;
+-        for (int engine_class = 0; engine_class <= 3; ++engine_class) {
++        for (int engine_class = 0; engine_class <= 4; ++engine_class) {
+             for (int instance = 0; instance < maxInstances; ++instance) {
+                 engine_info info;
+                 info.engine_class = engine_class;
+@@ -196,8 +196,8 @@
+         return -1;
+     }
+ 
+-    std::array<int, 4> enginesPerClass{};
+-    std::array<std::vector<std::pair<std::uint64_t, std::uint64_t>>, 4> engineConfigs;
++    std::array<int, 5> enginesPerClass{};
++    std::array<std::vector<std::pair<std::uint64_t, std::uint64_t>>, 5> engineConfigs;
+ 
+     for (const auto &engine : engines) {
+         if (openedConfigs.count(engine.active_config) && openedConfigs.count(engine.total_config)) {
+@@ -252,8 +252,8 @@
+         }
+ 
+         // Only expose Render (class 0) and Video (class 2) to match i915 parity
+-        constexpr int exposedClasses[] = {0, 2};
+-        const char* classNames[] = {"Render", "Copy", "Video", "Enhance"};
++        constexpr int exposedClasses[] = {0, 2, 4};
++        const char* classNames[] = {"Render", "Copy", "Video", "Enhance", "Compute"};
+ 
+         for (int engineClass : exposedClasses) {
+             if (enginesPerClass[engineClass] == 0) {

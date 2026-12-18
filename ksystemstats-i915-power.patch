@@ -1,0 +1,193 @@
+--- ksystemstats-6.8.3.orig/plugins/gpu/IntelHelper.cpp	2026-11-10 01:26:09.000000000 -0600
++++ ksystemstats-6.8.3/plugins/gpu/IntelHelper.cpp	2026-11-16 16:55:36.854673521 -0600
+@@ -76,7 +76,7 @@
+         }
+         const int type = config >> I915_PMU_CLASS_SHIFT;
+         if (type != I915_ENGINE_CLASS_RENDER && type != I915_ENGINE_CLASS_COPY && type != I915_ENGINE_CLASS_VIDEO
+-            && type != I915_ENGINE_CLASS_VIDEO_ENHANCE) {
++            && type != I915_ENGINE_CLASS_VIDEO_ENHANCE && type != I915_ENGINE_CLASS_COMPUTE) {
+             std::cerr << entry.path() << ": " << type << " is not an engine class \n";
+             continue;
+         }
+@@ -130,7 +130,7 @@
+ 
+     const int perfType = readType(deviceDir);
+     const auto engines = discoverEngines(deviceDir);
+-    std::array<size_t, 4> enginesPerClass{};
++    std::array<size_t, 5> enginesPerClass{};
+     for (const auto &engine : engines) {
+         ++enginesPerClass[engine.type];
+     }
+@@ -170,7 +170,7 @@
+     };
+     const size_t neededSize = sizeof(read_format) + sizeof(read_format::value) * idToEvent.size();
+     read_format *data = static_cast<read_format *>(operator new(neededSize));
+-    std::array<std::uint64_t, 4> engineCounters;
++    std::array<std::uint64_t, 5> engineCounters;
+     while (true) {
+         if (read(group_fd, data, neededSize) < 0) {
+             std::cerr << "Error reading events" << std::endl;
+@@ -202,6 +202,7 @@
+         std::cout << "|Copy|" << (enginesPerClass[I915_ENGINE_CLASS_COPY] ? (engineCounters[I915_ENGINE_CLASS_COPY] / enginesPerClass[I915_ENGINE_CLASS_COPY]) : 0);
+         std::cout << "|Video|" << (enginesPerClass[I915_ENGINE_CLASS_VIDEO] ? (engineCounters[I915_ENGINE_CLASS_VIDEO] / enginesPerClass[I915_ENGINE_CLASS_VIDEO]) : 0);
+         std::cout << "|Enhance|" << (enginesPerClass[I915_ENGINE_CLASS_VIDEO_ENHANCE] ? (engineCounters[I915_ENGINE_CLASS_VIDEO_ENHANCE] / enginesPerClass[I915_ENGINE_CLASS_VIDEO_ENHANCE]) : 0);
++        std::cout << "|Compute|" << (enginesPerClass.at(I915_ENGINE_CLASS_COMPUTE) ? (engineCounters.at(I915_ENGINE_CLASS_COMPUTE) / enginesPerClass.at(I915_ENGINE_CLASS_COMPUTE)) : 0);
+ 
+         std::cout << std::endl;
+         sleep(1);
+--- ksystemstats-6.8.3.orig/plugins/gpu/LinuxIntelGpu.h	2026-11-10 01:26:09.000000000 -0600
++++ ksystemstats-6.8.3/plugins/gpu/LinuxIntelGpu.h	2026-11-16 17:15:37.228215537 -0600
+@@ -25,9 +25,15 @@
+     KSysGuard::SensorProperty *m_copyUsage;
+     KSysGuard::SensorProperty *m_videoUsage;
+     KSysGuard::SensorProperty *m_enhanceUsage;
+-    void readPerfData();
++    KSysGuard::SensorProperty *m_computeUsage = nullptr;
++    double m_lastRenderPercent = 0.0;
++    double m_lastComputePercent = 0.0;
++      void readPerfData();
+     QProcess *m_helperProcess;
+     quint64 lastTimeStamp = 0;
+     quint64 lastFrequencyCount = 0;
+     std::map<KSysGuard::SensorProperty *, quint64> m_lastUsages;
++    QString m_energyPath;
++    quint64 m_lastEnergy = 0;
++    double m_maxPower = 0.0;
+ };
+--- ksystemstats-6.8.3.orig/plugins/gpu/LinuxIntelGpu.cpp	2026-11-10 01:26:09.000000000 -0600
++++ ksystemstats-6.8.3/plugins/gpu/LinuxIntelGpu.cpp	2026-11-16 17:15:33.539187262 -0600
+@@ -6,9 +6,12 @@
+ 
+ #include "LinuxIntelGpu.h"
+ #include "IntelHelperLocation.h"
++#include <algorithm>
+ 
+ #include <KLocalizedString>
+ 
++#include <QDir>
++#include <QFile>
+ #include <QProcess>
+ #include <QStandardPaths>
+ 
+@@ -17,6 +20,25 @@
+ LinuxIntelGpu::LinuxIntelGpu(const QString &id, const QString &name, udev_device *device)
+     : GpuDevice(id, name)
+ {
++    const QString pciPath = QString::fromLocal8Bit(udev_device_get_syspath(device));
++    QDir hwmonDir(pciPath + QStringLiteral("/hwmon"));
++    const auto hwmonEntries = hwmonDir.entryList({QStringLiteral("hwmon*")}, QDir::Dirs | QDir::NoDotAndDotDot);
++    for (const QString &entry : hwmonEntries) {
++        const QString candidateEnergy = hwmonDir.filePath(entry + QStringLiteral("/energy1_input"));
++        if (QFile::exists(candidateEnergy)) {
++            m_energyPath = candidateEnergy;
++            QFile maxPowerFile(hwmonDir.filePath(entry + QStringLiteral("/power1_max")));
++            if (maxPowerFile.open(QIODevice::ReadOnly)) {
++                bool ok = false;
++                const quint64 maxMicroWatts = maxPowerFile.readAll().trimmed().toULongLong(&ok);
++                if (ok && maxMicroWatts > 0) {
++                    m_maxPower = maxMicroWatts / 1000000.0;
++                }
++            }
++            break;
++        }
++    }
++
+     m_helperProcess = new QProcess(this);
+     m_helperProcess->setProgram(helperLocation);
+     m_helperProcess->setArguments({udev_device_get_sysname(device)});
+@@ -29,6 +51,8 @@
+             m_helperProcess->start();
+         } else {
+             m_helperProcess->terminate();
++            lastTimeStamp = 0;
++            m_lastEnergy = 0;
+         }
+     });
+ }
+@@ -42,6 +66,15 @@
+     m_videoUsage->setMin(0);
+     m_videoUsage->setMax(100);
+     m_videoUsage->setUnit(KSysGuard::UnitPercent);
++    m_computeUsage->setName(i18nc("@title", "Compute Usage"));
++    m_computeUsage->setPrefix(name());
++    m_computeUsage->setMin(0);
++    m_computeUsage->setMax(100);
++    m_computeUsage->setUnit(KSysGuard::UnitPercent);
++
++    if (m_maxPower > 0.0) {
++        m_powerProperty->setMax(m_maxPower);
++    }
+ }
+ 
+ void LinuxIntelGpu::makeSensors()
+@@ -49,6 +82,7 @@
+     GpuDevice::makeSensors();
+ 
+     m_videoUsage = new KSysGuard::SensorProperty(QStringLiteral("video"), QStringLiteral("video"), 0, this);
++    m_computeUsage = new KSysGuard::SensorProperty(QStringLiteral("compute"), QStringLiteral("compute"), 0, this);
+ }
+ 
+ void LinuxIntelGpu::readPerfData()
+@@ -60,28 +94,56 @@
+             continue;
+         }
+         const quint64 timestamp = parts[0].toULong();
++        const bool hasPreviousSample = (lastTimeStamp != 0 && timestamp > lastTimeStamp);
+         const quint64 timediff = timestamp - lastTimeStamp;
+         const double timeDiffSeconds = timediff / static_cast<double>(std::chrono::nanoseconds(std::chrono::seconds(1)).count());
+ 
+         lastTimeStamp = timestamp;
++
++        if (!m_energyPath.isEmpty()) {
++            QFile energyFile(m_energyPath);
++            if (energyFile.open(QIODevice::ReadOnly)) {
++                bool ok = false;
++                const quint64 energy = energyFile.readAll().trimmed().toULongLong(&ok);
++                if (ok) {
++                    if (hasPreviousSample && m_lastEnergy > 0 && energy >= m_lastEnergy) {
++                        const double watts = ((energy - m_lastEnergy) / 1000000.0) / timeDiffSeconds;
++                        m_powerProperty->setValue(watts);
++                    }
++                    m_lastEnergy = energy;
++                }
++            }
++        }
+         for (int i = 1; i < parts.size(); i += 2) {
+-            if (parts[i] == QLatin1String("Frequency")) {
+-                const quint64 frequencyCount = parts[i + 1].toULong();
++            if (parts.at(i) == QLatin1String("Frequency")) {
++                const quint64 frequencyCount = parts.at(i + 1).toULong();
+                 m_coreFrequencyProperty->setValue((frequencyCount - lastFrequencyCount) / timeDiffSeconds);
+                 lastFrequencyCount = frequencyCount;
+             } else {
+                 KSysGuard::SensorProperty *property = nullptr;
+-                if (parts[i] == QLatin1String("Render")) {
++                if (parts.at(i) == QLatin1String("Render")) {
+                     property = m_usageProperty;
+-                } else if (parts[i] == QLatin1String("Video")) {
++                } else if (parts.at(i) == QLatin1String("Video")) {
+                     property = m_videoUsage;
++                } else if (parts.at(i) == QLatin1String("Compute")) {
++                    property = m_computeUsage;
+                 }
+                 if (!property) {
+                     continue;
+                 }
+-                const auto value = parts[i + 1].toULong();
++                const auto value = parts.at(i + 1).toULong();
+                 auto &lastUsage = m_lastUsages[property];
+-                property->setValue((value - lastUsage) * 100.0 / timediff);
++                const double percent = (value - lastUsage) * 100.0 / timediff;
++                if (property == m_usageProperty) {
++                    m_lastRenderPercent = percent;
++                    m_usageProperty->setValue(std::max(m_lastRenderPercent, m_lastComputePercent));
++                } else if (property == m_computeUsage) {
++                    m_lastComputePercent = percent;
++                    m_computeUsage->setValue(percent);
++                    m_usageProperty->setValue(std::max(m_lastRenderPercent, m_lastComputePercent));
++                } else {
++                    property->setValue(percent);
++                }
+                 lastUsage = value;
+             }
+         }
