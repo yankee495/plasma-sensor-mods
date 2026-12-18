@@ -82,9 +82,9 @@ GPL-2.0-or-later (matching upstream KDE `libksysguard` and `ksystemstats`).
 
 ✨ Example Widgets.
 
-
+Example using i915 with ARC A750.
 ![Example using i915 with ARC A750.](i915_Sensors_Screenshot.jpg)
 
 
-
+Example using Xe with ARC A750.
 ![Example using Xe with ARC A750.](Xe_Sensors_Screenshot.jpg)
