@@ -1,3 +1,25 @@
+# Repos Added For Plasma-Sensor-Mods And Windowedplasmoid.
+
+✨ CachyOS & Arch
+
+✨ Leap 16.0 & 16.1
+
+✨ Mageia Cauldron
+
+✨ Tumbleweed
+
+✨ All repos contain Plasma Sensor Modifications And Windowedplasmoid packages.
+
+
+
+## 🔗 [Arch & Mageia Cauldron  Package Repo](https://download.opensuse.org/repositories/home:/Yankee495/)
+
+
+
+## 🔗 [Tumbleweed & Leap Package Repo](https://download.opensuse.org/repositories/home:/Yankee495:/branches:/openSUSE:/Factory/)
+
+
+
 # plasma-sensor-mods
 
 > **Note:** These build scripts are written for **CachyOS / Arch Linux**. However, if you know how to apply standard `-p1` patches, you can build them on any Linux distribution.
